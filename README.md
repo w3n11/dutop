@@ -1,8 +1,12 @@
-# dutop (1.1.0)
+# dutop (1.2.0)
 
-A simple, robust, and visually pleasing UNIX disk usage analyzer. 
+A simple, robust, and visually pleasing UNIX disk usage analyzer.
 
-Originally written a long time ago as a learning project, recently rediscovered, completely refactored, and documented. It combines the functionality of `du` with a clear, top-N visual ASCII bar graph. Feel free to use it, learn from it, or modify it.
+Originally written a long time ago as a learning project, recently rediscovered, completely refactored, and documented. It combines the functionality of `du` with a clear, top-N visual ASCII bar graph to immediately see what is taking up space on your drive. You can imagine it as a CLI alternative to Disk Usage Analyzer.
+
+Feel free to use it, learn from it, or modify it.
+
+See [CHANGELOG.md](CHANGELOG.md) for recent changes.
 
 ## Features
 
@@ -32,6 +36,7 @@ $ dutop -sx /
      7.76 MB [                                ] ...and 15 others.
    180.11 GB TOTAL
 ```
+_(example)_
 
 ## What it does NOT do
 
@@ -42,10 +47,11 @@ $ dutop -sx /
 ## Usage
 
 ```
-Usage: ./dutop [-n count] [-w barwidth] [-isxcCVh] [-d | -f] [directory]
+Usage: ./dutop [-n count] [-w barwidth] [-t size] [-isxcCTVh] [-d | -f] [directory]
 Options:
   -n count     Number of entries to show (0 for all, default: 10)
-  -w barwidth  Width of the bar graph excluding [] brackets (default: 32)
+  -w barwidth  Width of the bar graph excluding [] brackets (default: 45)
+  -t size      Ignore entries below (2, 20B, 4096, 4k, 1M, 2GB...) (default: 1B)
   -s           Silent mode (suppress errors)
   -x           Stay on one file system (ignore /proc, /sys, USBs, etc.)
   -i           Ignore hidden files/directories
@@ -53,6 +59,7 @@ Options:
   -f           Show only files (exclusive with -d)
   -C           Disable color output (monochrome)
   -c           Force color output (even when piping)
+  -T           Print out counted dirs, files and symlinks
   -V           Show version information and exit
   -h           Show this very helpful message
 
@@ -69,32 +76,51 @@ Default directory is current working directory.
 
 You can compile and install **dutop** directly from the source code. You will need standard C development tools (like `gcc` or `clang`).
 
-#### 1. Clone:
 
-```
+### 1. Clone the repository
+
+```bash
 git clone https://github.com/w3n11/dutop.git
 cd dutop
 ```
 
-#### 2. Compile:
+Or via GitHub CLI:
 
-```
-gcc -std=c99 -Wall -Wextra -Werror -pedantic -O2 -o dutop dutop.c
-```
-or run:
-```
-./compile.sh
+```bash
+gh repo clone w3n11/dutop
+cd dutop
 ```
 
-#### 3. Make it available system-wide
+### 2. Install
 
+```bash
+make
+sudo make install
 ```
-sudo cp dutop /usr/local/bin/
+
+To install locally without `sudo` (make sure `~/.local/bin` is in your `PATH`):
+
+```bash
+make install PREFIX=~/.local
 ```
+
+#### Other Makefile targets
+
+* `make test` — build and run the test suite (`./test.sh`)
+* `make strict` — compile with strict warnings and `-fanalyzer` (GCC 10+)
+* `make clean` — remove the compiled binary
+* `sudo make uninstall` — remove dutop from the system
+
 
 ## Memory safety & Testing
 
-This tool is tested on:
+### Tests:
+You can run `make test` (or `./test.sh`) to test if everything works correctly. If it doesn't, I would appreciate if you let me know.
+```
+Result: 45 passed, 0 failed
+```
+
+This tool was in version `1.1.0` tested on:
 
 * 1 000 nested directories
 * 10 000 files in a single directory

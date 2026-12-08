@@ -2,15 +2,16 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
+#include <stdint.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ctype.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 
 // command options
 static int opt_silent = 0;
@@ -19,6 +20,19 @@ static int opt_ignore_dot = 0;
 static int opt_only_files = 0;
 static int opt_only_dirs = 0;
 static int opt_color = 0;
+static int opt_track_entry_types = 0;
+
+/*
+    Type tracker for tracking counts of dirs, files and symlinks.
+    Used when option -T was chosen.
+
+    TODO: Possible upgrade to Td, Tf, Ts, Tdf, Tds, Tfs options via getopt T::
+*/
+typedef struct {
+    size_t directories;
+    size_t files;
+    size_t symlinks;
+} type_tracker;
 
 /*
     Either a file or directory record in target directory (CWD or agument-specified).
@@ -52,13 +66,29 @@ typedef struct {
     size_t capacity;
 } paths_stack_t;
 
+/*
+    Extracts if sb is dir, file or symlink and writes it to the type tracker.
+    Used when option -T was chosen.
+    If `t` is `NULL`, it does nothing.
+
+    Args:
+    - `t` type_tracker pointer to write the result into
+    ` `sb` stat struct of the entry from fstatat
+*/
+static void track_entry_type(type_tracker *t, const struct stat *sb) {
+    if (!t) return;
+
+    if (S_ISDIR(sb->st_mode)) t->directories++;
+    else if (S_ISREG(sb->st_mode)) t->files++;
+    else if (S_ISLNK(sb->st_mode)) t->symlinks++;
+}
 
 /*
     Fancy print function for errors with variable amount of arguments.
 
     All arguments shall be valid null terminated strings.
 */
-void print_error(const char * format, ...) {
+static void print_error(const char * format, ...) {
     if (opt_silent) return;
     fprintf(stderr, "dutop: ");
 
@@ -74,7 +104,7 @@ void print_error(const char * format, ...) {
     ---
     The stack holds dynamically allocated directory paths (`char *`) which are yet to be searched in.
 */
-void free_stack(paths_stack_t ** stack) {
+static void free_stack(paths_stack_t ** stack) {
     if (!stack || !*stack) return;
     for (size_t i = 0; i < (*stack)->size; i++) {
         free((*stack)->paths[i]);
@@ -90,7 +120,7 @@ void free_stack(paths_stack_t ** stack) {
     ---
     The stack holds dynamically allocated directory paths (`char *`) which are yet to be searched in.
 */
-void stack_init(paths_stack_t ** stack) {
+static void stack_init(paths_stack_t ** stack) {
     *stack = NULL;
     *stack = malloc(sizeof(**stack));
     if (!*stack) return;
@@ -109,7 +139,7 @@ void stack_init(paths_stack_t ** stack) {
     ---
     The stack holds dynamically allocated directory paths (`char *`) which are yet to be searched in.
 */
-int push(paths_stack_t ** stack, char * path) {
+static int push(paths_stack_t ** stack, char * path) {
     if ((*stack)->size + 1 >= (*stack)->capacity) {
         size_t new_capacity = (*stack)->capacity * 2;
         char ** new_ptr = realloc((*stack)->paths, new_capacity * sizeof(char *));
@@ -137,7 +167,7 @@ int push(paths_stack_t ** stack, char * path) {
     ---
     The stack holds dynamically allocated directory paths (`char *`) which are yet to be searched in.
 */
-char * pop(paths_stack_t ** stack) {
+static char * pop(paths_stack_t ** stack) {
     if (!*stack || (*stack)->size == 0) return NULL;
     return (*stack)->paths[--(*stack)->size];
 }
@@ -153,14 +183,14 @@ char * pop(paths_stack_t ** stack) {
     Returns:
     - `0` if no errors occured, else `-1`
 */
-int get_entry_from_dir(entry * entry, char * dir_path, dev_t source_dev) {
+static int get_entry_from_dir(entry * v_entry, char * dir_path, dev_t source_dev, type_tracker * type_track) {
     int retval = -1;
     paths_stack_t * stack = NULL;
     DIR * dir = NULL;
-    entry->size = 0;
+    v_entry->size = 0;
     // snprintf(entry->name, PATH_MAX, "%s", dir_path);
-    entry->name = strdup(dir_path);
-    if (!entry->name) {
+    v_entry->name = strdup(dir_path);
+    if (!v_entry->name) {
         print_error("memory allocation failed: %s\n", strerror(errno));
         goto err;
     }
@@ -171,7 +201,10 @@ int get_entry_from_dir(entry * entry, char * dir_path, dev_t source_dev) {
         goto err;
     }
     char * initial_path = strdup(dir_path);
-    if (!initial_path) goto err;
+    if (!initial_path) {
+        print_error("memory allocation failed: %s\n", strerror(errno));
+        goto err;
+    }
     push(&stack, initial_path);
 
     while (stack->size > 0) {
@@ -199,7 +232,7 @@ int get_entry_from_dir(entry * entry, char * dir_path, dev_t source_dev) {
             if (strcmp(dirent->d_name, ".") == 0 || strcmp(dirent->d_name, "..") == 0) continue;
             if (fstatat(dir_fd, dirent->d_name, &sb, AT_SYMLINK_NOFOLLOW) == -1) continue;
             if (opt_one_dev && sb.st_dev != source_dev) continue;
-            entry->size += sb.st_size;
+            v_entry->size += (size_t)sb.st_size;
 
             if (S_ISDIR(sb.st_mode)) {
                 size_t path_len = strlen(curr_dir_path) + 1 + strlen(dirent->d_name) + 1;
@@ -212,6 +245,7 @@ int get_entry_from_dir(entry * entry, char * dir_path, dev_t source_dev) {
                 snprintf(new_path, path_len, "%s/%s", curr_dir_path, dirent->d_name);
                 push(&stack, new_path);
             }
+            track_entry_type(type_track, &sb);
         }
         if (dir) closedir(dir);
         dir = NULL;
@@ -221,9 +255,9 @@ int get_entry_from_dir(entry * entry, char * dir_path, dev_t source_dev) {
 err:
     if (stack) free_stack(&stack);
     if (dir) closedir(dir);
-    if (retval != 0 && entry->name) {
-        free(entry->name);
-        entry->name = NULL;
+    if (retval != 0 && v_entry->name) {
+        free(v_entry->name);
+        v_entry->name = NULL;
     }
     return retval;
 }
@@ -231,15 +265,15 @@ err:
 /*
     Compares entries (`entry` type) based on their attribute `size`. Used as custom sort function. Behaviour standard.
 */
-int cmp_entries(const void * a , const void * b) {
-    size_t size_a = ((entry *)a)->size;
-    size_t size_b = ((entry *)b)->size;
+static int cmp_entries(const void * a , const void * b) {
+    size_t size_a = ((const entry *)a)->size;
+    size_t size_b = ((const entry *)b)->size;
     if (size_b > size_a) return 1;
     if (size_b < size_a) return -1;
     return 0;
 }
 
-void free_entries(entry * entries, size_t entries_count) {
+static void free_entries(entry * entries, size_t entries_count) {
     if (!entries) return;
     for (size_t i = 0; i < entries_count; i++) {
         if (entries[i].name) {
@@ -259,7 +293,7 @@ void free_entries(entry * entries, size_t entries_count) {
     ---
     If the `bar_width` is less than 3, the function does nothing and ends silently.
 */
-void print_bar(size_t actual_size, size_t max_size, size_t bar_width) {
+static void print_bar(size_t actual_size, size_t max_size, size_t bar_width) {
     if (bar_width < 3) return;
 
     char * bar = malloc(bar_width + 1);
@@ -269,7 +303,7 @@ void print_bar(size_t actual_size, size_t max_size, size_t bar_width) {
 
     size_t hash_count = 0;
     if (max_size > 0) {
-        hash_count = (size_t)(((double)actual_size / max_size) * (bar_width - 2));
+        hash_count = (size_t)(((double)actual_size / (double)max_size) * (double)(bar_width - 2));
     }
 
     if (hash_count > bar_width - 2) hash_count = bar_width - 2;
@@ -282,7 +316,7 @@ void print_bar(size_t actual_size, size_t max_size, size_t bar_width) {
     if (opt_color) {
         double ratio = 0.0;
         if (max_size > 0) {
-            ratio = (double)actual_size / max_size;
+            ratio = (double)actual_size / (double)max_size;
         }
 
         int r = (ratio < 0.5) ? (int)(255 * (ratio * 2.0)) : 255;
@@ -304,7 +338,7 @@ void print_bar(size_t actual_size, size_t max_size, size_t bar_width) {
     - `size` of the entry
     - `buf` the buffer to write the final format into
 */
-void format_size(size_t size, char *buf) {
+static void format_size(size_t size, char *buf) {
     const double TB = 1024.0 * 1024.0 * 1024.0 * 1024.0;
     const double GB = 1024.0 * 1024.0 * 1024.0;
     const double MB = 1024.0 * 1024.0;
@@ -322,21 +356,86 @@ void format_size(size_t size, char *buf) {
     }
 }
 
+/*
+    Prints formatted entry types if -T option was chosen.
+
+    Args:
+    - `t` type_tracker pointer to read data from
+*/
+static void print_entry_types(const type_tracker *t) {
+    const char *parts[3];
+    size_t counts[3];
+    int n = 0;
+
+    if (t->directories > 0) { counts[n] = t->directories; parts[n++] = "dirs"; }
+    if (t->files > 0) { counts[n] = t->files; parts[n++] = "files"; }
+    if (t->symlinks > 0) { counts[n] = t->symlinks; parts[n++] = "symlinks"; }
+
+    if (n == 0) return;
+
+    printf(" across ");
+    for (int i = 0; i < n; i++) {
+        if (i > 0) printf(i == n - 1 ? " and " : ", ");
+        printf("%zu %s", counts[i], parts[i]);
+    }
+}
+
+/*
+    Parses size for the -t option
+
+    Args:
+    - `str` the string to parse from (1, 2kB, 3MB, 4567GB)
+    - `out` parsed size in bytes
+*/
+static int parse_size(const char *str, size_t *out) {
+    if (!str) return -1;
+    while (isspace((unsigned char)*str)) str++;
+    if (*str == '\0' || *str == '-') return -1;
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(str, &end, 10);
+    if (errno == ERANGE || end == str) return -1;
+
+    size_t mult = 1;
+    if (*end != '\0') {
+        char unit = (char)toupper((unsigned char)*end);
+        if (end[1] != '\0' && !(unit != 'B' && toupper((unsigned char)end[1]) == 'B' && end[2] == '\0')) {
+            return -1;
+        }
+
+        switch (unit) {
+            case 'B': mult = 1; break;
+            case 'K': mult = 1024ULL; break;
+            case 'M': mult = 1024ULL * 1024; break;
+            case 'G': mult = 1024ULL * 1024 * 1024; break;
+            case 'T': mult = 1024ULL * 1024 * 1024 * 1024; break;
+            default:  return -1;
+        }
+    }
+
+    if (val > SIZE_MAX / mult) return -1;
+    *out = (size_t)val * mult;
+    return 0;
+}
 
 // main
 int main(int argc, char * argv[]) {
+    // entry is one record (file, dir, symlink...) in currently processed dir
     int retval = EXIT_FAILURE;
-    size_t n_entries = 10;
-    int bar_width = 47; // the final bar summary default width (45 + 2 for brackets)
-    char * target_dir = "."; // default dir is cwd
-    DIR * dir = NULL;
-    entry * entries = NULL;
-    size_t n_entry = 0; // this has to be defined before the first `goto err`
+    size_t n_entries = 10;           // default amount of printed out entries
+    size_t bar_width = 47;           // the final bar summary default width (45 + 2 for brackets)
+    char * target_dir = ".";         // default dir is cwd
+    DIR * dir = NULL;                // dir pointer, defined before goto err
+    entry * entries = NULL;          // a place to store entries
+    size_t n_entry = 0;              // tracks how many entries have been loaded, this has to be defined before the first `goto err`
+    type_tracker type_track = { 0 }; // tracks how many dirs, files and symlinks were searched
+    size_t min_size = 1;             // every entry below this size is ommitted
 
     opt_color = (isatty(STDOUT_FILENO) && getenv("NO_COLOR") == NULL);
 
     int opt;  // love getopt <3
-    while ((opt = getopt(argc, argv, "n:w:sxidfcChV")) != -1) {
+    while ((opt = getopt(argc, argv, "n:w:sxidfcChVt:T")) != -1) {
         switch (opt) {
             case 'V': {
                 printf("dutop version %s\n", VERSION);
@@ -361,7 +460,7 @@ int main(int argc, char * argv[]) {
                     print_error("invalid argument: bar width should be greater or equal to 1.\n");
                     goto err;
                 }
-                bar_width = (int)arg_bar_width + 2; // + 2 for brackets
+                bar_width = (size_t)arg_bar_width + 2; // + 2 for brackets
                 break;
             }
             case 'i': {
@@ -392,13 +491,25 @@ int main(int argc, char * argv[]) {
                 opt_color = 0; // force colorless mode (last -c | -C wins)
                 break;
             }
+            case 't': {
+                if (parse_size(optarg, &min_size) != 0) {  // completely ommit files smaller than value
+                    print_error("invalid size argument: '%s' (use e.g. 4K, 10M, 2G).\n", optarg);
+                    goto err;
+                }
+                break;
+            }
+            case 'T': {
+                opt_track_entry_types = 1; // track dir, file and symlink count
+                break;
+            }
             case 'h':
             case '?':
             default: // help
-            fprintf(stderr, "Usage: %s [-n count] [-w barwidth] [-isxcCVh] [-d | -f] [directory]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [-n count] [-w barwidth] [-t size] [-isxcCTVh] [-d | -f] [directory]\n", argv[0]);
             fprintf(stderr, "Options:\n");
             fprintf(stderr, "  -n count     Number of entries to show (0 for all, default: 10)\n");
-            fprintf(stderr, "  -w barwidth  Width of the bar graph excluding [] brackets (default: 32)\n");
+            fprintf(stderr, "  -w barwidth  Width of the bar graph excluding [] brackets (default: 45)\n");
+            fprintf(stderr, "  -t size      Ignore entries below (2, 20B, 4096, 4k, 1M, 2GB...) (default: 1B)\n");
             fprintf(stderr, "  -s           Silent mode (suppress errors)\n");
             fprintf(stderr, "  -x           Stay on one file system (ignore /proc, /sys, USBs, etc.)\n");
             fprintf(stderr, "  -i           Ignore hidden files/directories\n");
@@ -406,6 +517,7 @@ int main(int argc, char * argv[]) {
             fprintf(stderr, "  -f           Show only files (exclusive with -d)\n");
             fprintf(stderr, "  -C           Disable color output (monochrome)\n");
             fprintf(stderr, "  -c           Force color output (even when piping)\n");
+            fprintf(stderr, "  -T           Print out counted dirs, files and symlinks\n");
             fprintf(stderr, "  -V           Show version information and exit\n");
             fprintf(stderr, "  -h           Show this very helpful message\n");
             fprintf(stderr, "\nDefault directory is current working directory.\n");
@@ -466,7 +578,7 @@ int main(int argc, char * argv[]) {
         if (opt_one_dev && sb.st_dev != source_dev) continue;
         entry curr_entry = { .size = 0, .name = NULL};
         if (S_ISDIR(sb.st_mode) && !opt_only_files) {
-            if (get_entry_from_dir(&curr_entry, dirent->d_name, source_dev)) {
+            if (get_entry_from_dir(&curr_entry, dirent->d_name, source_dev, opt_track_entry_types ? &type_track : NULL)) {
                 print_error("failed to traverse directory '%s'\n", dirent->d_name);
                 continue;
             }
@@ -476,9 +588,9 @@ int main(int argc, char * argv[]) {
                 print_error("memory allocation failed: %s\n", strerror(errno));
                 goto err;
             }
-            curr_entry.size = sb.st_size;
+            curr_entry.size = (size_t)sb.st_size;
         }
-        if (curr_entry.size > 0) {
+        if (curr_entry.name && curr_entry.size >= min_size) {
             if (n_entry + 1 == entries_size) {
                 entry * new_entries = realloc(entries, entries_size * 2 * sizeof(entry));
                 if (!new_entries) {
@@ -493,19 +605,20 @@ int main(int argc, char * argv[]) {
             // if size is 0, deallocation of potentially allocated name needed
             if (curr_entry.name) free(curr_entry.name);
         }
-        // total_entries++;
+        track_entry_type(&type_track, &sb);
     }
-    qsort(entries, n_entry, sizeof(entry), cmp_entries);
+    if (n_entry > 0) {
+        qsort(entries, n_entry, sizeof(entry), cmp_entries);
+    }
 
     size_t to_print = (n_entry < n_entries) ? n_entry : n_entries;
     others_size = 0;
     for (size_t i = to_print; i < n_entry; i++) {
         others_size += entries[i].size;
     }
-    size_t max_val = entries[0].size;
-    if (others_size > max_val) {
-        max_val = others_size;
-    }
+
+    size_t max_val = (n_entry > 0) ? entries[0].size : 0;
+    if (others_size > max_val) max_val = others_size;
     if (max_val == 0) max_val = 1;
 
 
@@ -531,7 +644,11 @@ int main(int argc, char * argv[]) {
     // printf("----------------------------------------------------------------\n");
     char total_size_str[32];
     format_size(total_size, total_size_str);
-    printf("%12s TOTAL\n", total_size_str);
+    printf("%12s TOTAL", total_size_str);
+    if (opt_track_entry_types) {
+        print_entry_types(&type_track);
+    }
+    putchar('\n');
 
     retval = 0;
 err:
